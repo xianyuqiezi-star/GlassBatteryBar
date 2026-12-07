@@ -12,7 +12,7 @@
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <RuntimeIdentifiers>win-x64</RuntimeIdentifiers>
     <ApplicationIcon>Assets\app.ico</ApplicationIcon>
-    <Version>1.2.0</Version>
+    <Version>1.2.1</Version>
     <Product>GlassBatteryBar</Product>
     <Description>Apple Liquid Glass Wireless Keyboard &amp; Mouse Battery Status Bar</Description>
     <DebugType>none</DebugType>

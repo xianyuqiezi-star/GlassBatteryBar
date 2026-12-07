@@ -16,6 +16,13 @@ public partial class App : System.Windows.Application
 
     protected override void OnStartup(StartupEventArgs e)
     {
+        if (e.Args.Contains("--self-check", StringComparer.OrdinalIgnoreCase))
+        {
+            Services.HidBatteryReader.RunSelfCheck();
+            Shutdown(0);
+            return;
+        }
+
         DispatcherUnhandledException += (_, args) =>
         {
             LogCrash("DispatcherUnhandledException", args.Exception);
