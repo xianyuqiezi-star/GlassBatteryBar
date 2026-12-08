@@ -68,13 +68,13 @@ public sealed class HidBatteryReader : IDisposable
     private const uint FILE_FLAG_OVERLAPPED = 0x40000000;
 
     private readonly object _hidLock = new();
-    // Keyboard: rock-solid ADC (no 8K sensor sag), large 4000-8000mAh battery
+    // Keyboard: rock-solid ADC (no 8K sensor sag), large 4000-8000mAh battery (~5-12 min per 1% in CV phase)
     private readonly BatteryStabilizer _kbdStabilizer = new(
         isMouse: false,
         windowSize: 3,
         minClimbDelta: 2,
         nearFullClimbDelta: 2,
-        stallTimeout: TimeSpan.FromMinutes(6.0),
+        stallTimeout: TimeSpan.FromMinutes(15.0),
         dischargeSuppressMaxJump: 2);
 
     // Mouse (AJAZZ AJ179 PRO magnetic dock): 8K sensor ADC sag/rebound on desk,
@@ -174,6 +174,7 @@ public sealed class HidBatteryReader : IDisposable
     public event Action? HardwareEventReceived;
 
     private int? _lastKeyboardPct;
+    private int? _lastRawKeyboardPct;
     private int? _lastMousePct;
     private int? _lastRawMousePct;
     private int? _lastMouseActiveDpi;
@@ -190,6 +191,7 @@ public sealed class HidBatteryReader : IDisposable
             _mouseStabilizer.Reset();
             _wasKbdOnline = false;
             _wasKbdSleeping = false;
+            _lastRawKeyboardPct = null;
             _lastRawMousePct = null;
         }
     }
@@ -263,18 +265,23 @@ public sealed class HidBatteryReader : IDisposable
                 while (!ct.IsCancellationRequested)
                 {
                     int n = await stream.ReadAsync(buf.AsMemory(0, buf.Length), ct);
-                    if (n >= 6 && buf[0] == 0x05 && buf[1] == 0x88)
+                    if (n >= 5 && buf[0] == 0x05 && buf[1] == 0x88)
                     {
-                        int lvl = buf[4];
-                        byte flags = buf[5];
-                        bool charging = (flags & 0x02) != 0;
-                        lock (_ep2Lock)
+                        // Supports both custom 2305_v305 EP2 hook (05 88 CA lvl flags) and stock (05 88 00 00 lvl flags)
+                        bool customTag = buf[2] == 0xCA;
+                        if (customTag || n >= 6)
                         {
-                            if (lvl >= 1 && lvl <= 100) _ep2KbdLevel = lvl;
-                            _ep2KbdCharging = charging;
-                            _ep2KbdUpdatedAt = DateTime.Now;
+                            int lvl = customTag ? buf[3] : buf[4];
+                            byte flags = customTag ? buf[4] : buf[5];
+                            bool charging = customTag ? (flags & 0x03) != 0 : (flags & 0x02) != 0;
+                            lock (_ep2Lock)
+                            {
+                                if (lvl >= 1 && lvl <= 100) _ep2KbdLevel = lvl;
+                                _ep2KbdCharging = charging;
+                                _ep2KbdUpdatedAt = DateTime.Now;
+                            }
+                            HardwareEventReceived?.Invoke();
                         }
-                        HardwareEventReceived?.Invoke();
                     }
                 }
             }
@@ -429,8 +436,10 @@ public sealed class HidBatteryReader : IDisposable
             // and skip wireless voltage-step inference when already >= 98% full (0xF7 caps at 100%).
             if (_isMouse && verifiedDoubleRead && _displayed.HasValue && _displayed.Value <= 97 && !hardwareCharging.HasValue && !_inferredCharging && mouseStationary)
             {
-                int baseVal = _displayed.Value;
-                int fastDelta = baseVal >= 95 ? 3 : 4;
+                int baseVal = (_lastChargeExitedAt != DateTime.MinValue && _stationaryTrough.HasValue)
+                    ? Math.Max(_displayed.Value, _stationaryTrough.Value)
+                    : _displayed.Value;
+                int fastDelta = baseVal >= 92 ? 3 : 4;
 
                 if (sample >= baseVal + fastDelta)
                 {
@@ -499,12 +508,15 @@ public sealed class HidBatteryReader : IDisposable
                                 _troughAt = now;
                             }
 
-                            if (_displayed.Value <= 97)
+                            if (_displayed.Value <= 98)
                             {
-                                int dockDelta = _displayed.Value >= 95 ? 3 : 4;
-                                bool dockStep = median >= _displayed.Value + dockDelta;
+                                int stepBase = (_lastChargeExitedAt != DateTime.MinValue && _stationaryTrough.HasValue)
+                                    ? Math.Max(_displayed.Value, _stationaryTrough.Value)
+                                    : _displayed.Value;
+                                int dockDelta = stepBase >= 92 ? 3 : 4;
+                                bool dockStep = stepBase <= 97 && median >= stepBase + dockDelta;
                                 bool postSettleClimb = _stationaryTrough.HasValue
-                                    && median >= _stationaryTrough.Value + 3
+                                    && median >= _stationaryTrough.Value + 2
                                     && median >= _displayed.Value + 2;
 
                                 if (dockStep || postSettleClimb)
@@ -530,13 +542,10 @@ public sealed class HidBatteryReader : IDisposable
                         int baseRef = _recentTrough ?? median;
                         int neededClimb = baseRef >= 97 ? _nearFullClimbDelta : _minClimbDelta;
 
-                        if (median >= baseRef + 6)
-                        {
-                            // A >=6% jump on a 4000-8000mAh keyboard is always a post-sleep / offline wall-charge refresh
-                            // (dongle SRAM catching up to real keyboard battery), NEVER gradual live charging from baseRef!
-                            return SyncImmediate(median, hardwareCharging, now);
-                        }
-                        if (median >= baseRef + neededClimb && median < 99)
+                        // Sleep-wake / reconnect refreshes already call SyncImmediate before Update().
+                        // While awake and online on 2.4G, a >=2% upward jump (including +6~15% 5V USB-C plug-in step)
+                        // is genuine live charging — never swallow it with SyncImmediate!
+                        if (baseRef <= 97 && median >= baseRef + neededClimb)
                         {
                             _preChargeBase = baseRef;
                             _inferredCharging = true;
@@ -564,26 +573,28 @@ public sealed class HidBatteryReader : IDisposable
                         return (_displayed, false);
                     }
 
-                    int evalSample = _isMouse ? median : sample;
+                    int evalSample = median;
                     if (evalSample > _chargePeak)
                     {
                         _chargePeak = evalSample;
                         _lastClimbAt = now;
                     }
 
-                    // 5s minimum dwell prevents entry/exit threshold chatter; mouse evaluates median to resist single-frame ADC dips
-                    bool pastMinDwell = !_isMouse || (now - _chargeEnteredAt) >= TimeSpan.FromSeconds(5);
+                    // 5s minimum dwell prevents entry/exit threshold chatter; evaluating median resists single-frame ADC dips
+                    bool pastMinDwell = (now - _chargeEnteredAt) >= TimeSpan.FromSeconds(5);
 
                     bool unconfirmedSmallJump = _isMouse
                         && _preChargeBase < 92
                         && _chargePeak <= _preChargeBase + 2
-                        && (now - _chargeEnteredAt) > TimeSpan.FromSeconds(45);
+                        && (now - _chargeEnteredAt) > TimeSpan.FromSeconds(100);
 
+                    int dropFloor = (_isMouse && _chargePeak >= _preChargeBase + 3) ? _preChargeBase + 1 : _preChargeBase;
+                    int peakDropMargin = _isMouse ? 5 : 3;
                     bool droppedBackToBase = pastMinDwell
-                        && (evalSample <= (_isMouse ? _preChargeBase + 1 : _preChargeBase) || evalSample <= _chargePeak - 5);
-                    bool maxChargeDurationExceeded = _isMouse && (now - _chargeEnteredAt) > TimeSpan.FromMinutes(120);
+                        && (evalSample <= dropFloor || evalSample <= _chargePeak - peakDropMargin);
+                    bool maxChargeDurationExceeded = (now - _chargeEnteredAt) > (_isMouse ? TimeSpan.FromMinutes(120) : TimeSpan.FromMinutes(240));
                     bool stalledLong = (now - _lastClimbAt) > _stallTimeout && evalSample < 98
-                        && (!_isMouse || evalSample <= _displayed.Value + 3 || maxChargeDurationExceeded);
+                        && (evalSample <= _displayed.Value + 3 || maxChargeDurationExceeded);
                     bool fullAndIdleTooLong = evalSample >= 98 && _displayed >= evalSample && (now - _lastClimbAt) > TimeSpan.FromMinutes(3);
 
                     if (unconfirmedSmallJump || droppedBackToBase || stalledLong || fullAndIdleTooLong)
@@ -604,13 +615,7 @@ public sealed class HidBatteryReader : IDisposable
             {
                 _downConfirmCount = 0;
                 _upSyncConfirmCount = 0;
-                if (!_isMouse && median >= cur + 3)
-                {
-                    // Keyboard has no 8K dock surface-charge spike: never lag far behind actual SoC!
-                    _displayed = median;
-                    _lastDisplayStepAt = now;
-                }
-                else if (sample > cur && (now - _lastDisplayStepAt) >= (_isMouse ? TimeSpan.FromSeconds(35) : TimeSpan.FromSeconds(8)))
+                if (sample > cur && (now - _lastDisplayStepAt) >= (_isMouse ? TimeSpan.FromSeconds(35) : TimeSpan.FromSeconds(30)))
                 {
                     _displayed = Math.Min(100, cur + 1);
                     _lastDisplayStepAt = now;
@@ -640,9 +645,9 @@ public sealed class HidBatteryReader : IDisposable
             if (median < cur)
             {
                 _downConfirmCount++;
-                if (_isMouse && median <= cur - 6 && _downConfirmCount >= 4)
+                if (median <= cur - 6 && _downConfirmCount >= 4)
                 {
-                    // Large sustained drop (e.g. lifted off 5V dock or stale inflated cache): snap to real open-circuit voltage
+                    // Large sustained drop (e.g. lifted off 5V dock / unplugged wall charger / stale inflated cache): snap to real open-circuit voltage
                     return SyncImmediate(median, hardwareCharging, now);
                 }
                 if (_downConfirmCount >= 4 && (now - _lastDisplayStepAt) >= TimeSpan.FromSeconds(15))
@@ -759,7 +764,7 @@ public sealed class HidBatteryReader : IDisposable
         {
             var now = DateTime.Now;
             var (cursorMoved, cursorIdle) = SampleCursorState(now);
-            bool mouseStationary = !cursorMoved && cursorIdle >= TimeSpan.FromSeconds(3.0);
+            bool mouseStationary = !cursorMoved && cursorIdle >= TimeSpan.FromSeconds(2.0);
             bool mouseSettled = !cursorMoved && cursorIdle >= TimeSpan.FromSeconds(5.0);
 
             // Re-scan SetupDi USB HID list every 3s (or if cache is empty) so 500ms polling stays ~0% CPU
@@ -1375,6 +1380,31 @@ public sealed class HidBatteryReader : IDisposable
                 return new DeviceBatteryInfo(PeripheralKind.Keyboard, displayName, ep.Vid, ep.Pid, _lastKeyboardPct, false, true, hwCharging ?? false, now, null, rawHex);
             }
 
+            bool verifiedKbdRead = false;
+            int? prevKbdRaw = _lastRawKeyboardPct;
+            if (prevKbdRaw.HasValue && rawPct == prevKbdRaw.Value)
+            {
+                verifiedKbdRead = true;
+            }
+            else
+            {
+                Thread.Sleep(20);
+                if (HidD_SetFeature(handle, cmd, 65))
+                {
+                    Thread.Sleep(20);
+                    byte[] resp2 = new byte[65];
+                    if (HidD_GetFeature(handle, resp2, 65) && resp2[1] <= 0x01 && resp2[5] == 0x01 && resp2[4] == 0x00 && resp2[2] >= 1 && resp2[2] <= 100)
+                    {
+                        if (Math.Abs(resp2[2] - rawPct) <= 1)
+                        {
+                            verifiedKbdRead = true;
+                        }
+                        rawPct = resp2[2];
+                    }
+                }
+            }
+            _lastRawKeyboardPct = rawPct;
+
             (int? stabilized, bool isCharging) result;
             if (!_wasKbdOnline || _wasKbdSleeping)
             {
@@ -1383,7 +1413,7 @@ public sealed class HidBatteryReader : IDisposable
             }
             else
             {
-                result = _kbdStabilizer.Update(rawPct, hwCharging, now);
+                result = _kbdStabilizer.Update(rawPct, hwCharging, now, verifiedKbdRead);
             }
 
             _wasKbdOnline = true;
@@ -1408,24 +1438,33 @@ public sealed class HidBatteryReader : IDisposable
 
             bool verifiedDoubleRead = false;
             int? prevRaw = _lastRawMousePct;
-            if (online && (!prevRaw.HasValue || rawPct != prevRaw.Value))
+            if (online)
             {
-                Thread.Sleep(20);
-                if (HidD_SetFeature(handle, cmd, 65))
+                if (prevRaw.HasValue && rawPct == prevRaw.Value)
+                {
+                    // Consecutive 500ms 0xF7 reads already agree -> verified steady reading so fast dock snap works
+                    // even when the 5V voltage jump happened during the initial <2s cursor settle window
+                    verifiedDoubleRead = true;
+                }
+                else
                 {
                     Thread.Sleep(20);
-                    byte[] resp2 = new byte[65];
-                    if (HidD_GetFeature(handle, resp2, 65) && resp2[1] <= 0x01 && resp2[2] == 0x00 && resp2[4] == 0x01 && resp2[3] >= 1 && resp2[3] <= 100)
+                    if (HidD_SetFeature(handle, cmd, 65))
                     {
-                        if (Math.Abs(resp2[3] - rawPct) <= 1)
+                        Thread.Sleep(20);
+                        byte[] resp2 = new byte[65];
+                        if (HidD_GetFeature(handle, resp2, 65) && resp2[1] <= 0x01 && resp2[2] == 0x00 && resp2[4] == 0x01 && resp2[3] >= 1 && resp2[3] <= 100)
                         {
-                            verifiedDoubleRead = true;
+                            if (Math.Abs(resp2[3] - rawPct) <= 1)
+                            {
+                                verifiedDoubleRead = true;
+                            }
+                            rawPct = resp2[3];
                         }
-                        rawPct = resp2[3];
                     }
                 }
+                _lastRawMousePct = rawPct;
             }
-            if (online) _lastRawMousePct = rawPct;
 
             var (stabilized, isCharging) = online
                 ? _mouseStabilizer.Update(rawPct, hwCharging, now, verifiedDoubleRead, mouseMovedRecently, mouseStationary, mouseSettled)
@@ -1529,5 +1568,88 @@ public sealed class HidBatteryReader : IDisposable
         for (int sec = 16; sec <= 26; sec++)
             inHand = s.Update(45, null, t0.AddSeconds(sec), false, true, false, false);
         Check(inHand.Percentage == 45 && !inHand.IsCharging, $"in-hand post-charge resync pct={inHand.Percentage}");
+
+        // 11) Dock jump occurring at t=0.5s (before mouseStationary) must trigger fast snap as soon as mouseStationary hits at t=2s
+        s.Reset();
+        s.Update(80, null, t0, true, true, false, false);
+        Check(!s.Update(86, null, t0.AddSeconds(0.5), true, false, false, false).IsCharging, "early jump waits for stationary");
+        Check(!s.Update(86, null, t0.AddSeconds(1.5), true, false, false, false).IsCharging, "still waiting at 1.5s");
+        Check(s.Update(86, null, t0.AddSeconds(2.0), true, false, true, false).IsCharging, "fast snap triggers at 2s on steady verified read");
+
+        // 12) High-SoC CV phase: 92% -> 95% (+3%) snaps into charging; 92% moving sag (90%) -> desk idle (93%) does NOT
+        s.Reset();
+        s.Update(92, null, t0, true, false, false, false);
+        s.Update(90, null, t0.AddSeconds(1), true, true, false, false);
+        foreach (int dt in new[] { 2, 4, 6, 10 })
+            Check(!s.Update(93, null, t0.AddSeconds(dt), true, false, dt >= 2, dt >= 5).IsCharging, $"92% desk rebound dt={dt}");
+        Check(s.Update(95, null, t0.AddSeconds(12), true, false, true, true).IsCharging, "92->95 high-SoC dock snap");
+
+        // 13) Zero-initial-jump dock at 90%: settles at 90%, climbs 91% -> 92% -> enters charging at +2% and tolerates 92->91 ADC jitter
+        s.Reset();
+        s.Update(90, null, t0, true, false, false, false);
+        for (int sec = 5; sec <= 10; sec++)
+            Check(!s.Update(90, null, t0.AddSeconds(sec), true, false, true, true).IsCharging, $"90% flat sec={sec}");
+        for (int sec = 45; sec <= 50; sec++)
+            Check(!s.Update(91, null, t0.AddSeconds(sec), true, false, true, true).IsCharging, $"90->91 +1% not yet charging sec={sec}");
+        (int? Percentage, bool IsCharging) cvClimb = default;
+        for (int sec = 90; sec <= 95; sec++)
+            cvClimb = s.Update(92, null, t0.AddSeconds(sec), true, false, true, true);
+        Check(cvClimb.IsCharging, "90->92 post-settle +2% climb enters charging");
+        Check(s.Update(91, null, t0.AddSeconds(105), true, false, true, true).IsCharging, "92->91 boundary jitter stays charging");
+        for (int sec = 106; sec <= 145; sec += 5)
+            Check(s.Update(92, null, t0.AddSeconds(sec), true, false, true, true).IsCharging, $"90->92 holds until 93% sec={sec}");
+        Check(s.Update(93, null, t0.AddSeconds(150), true, false, true, true).IsCharging, "reaches 93% smoothly");
+
+        // 14) 98% -> 100% post-settle climb enters charging (was blocked above 97%)
+        s.Reset();
+        s.Update(98, null, t0, true, false, false, false);
+        for (int sec = 5; sec <= 10; sec++)
+            Check(!s.Update(98, null, t0.AddSeconds(sec), true, false, true, true).IsCharging, $"98% flat sec={sec}");
+        (int? Percentage, bool IsCharging) nearFull = default;
+        for (int sec = 50; sec <= 55; sec++)
+            nearFull = s.Update(100, null, t0.AddSeconds(sec), true, false, true, true);
+        Check(nearFull.IsCharging, "98->100 post-settle climb enters charging");
+
+        // 15) Awake 2.4G keyboard plugged into 5V charger: 75% -> 86% (+11%) must enter charging immediately (NOT SyncImmediate!),
+        //     stay charging across 10m CV plateau, and exit cleanly when unplugged (86% -> 76%)
+        var k = new BatteryStabilizer(false, 3, 2, 2, TimeSpan.FromMinutes(15), 2);
+        k.SyncImmediate(75, null, t0);
+        k.Update(75, null, t0.AddSeconds(1), true);
+        k.Update(86, null, t0.AddSeconds(2), true);
+        var kPlug = k.Update(86, null, t0.AddSeconds(2.5), true);
+        Check(kPlug.IsCharging && kPlug.Percentage == 75, $"kbd 75->86 plug-in charging pct={kPlug.Percentage}");
+        for (int min = 1; min <= 10; min++)
+            Check(k.Update(86, null, t0.AddMinutes(min), true).IsCharging, $"kbd steady CV charging min={min}");
+        k.Update(76, null, t0.AddMinutes(11), true);
+        var kUnplug = k.Update(76, null, t0.AddMinutes(11).AddSeconds(0.5), true);
+        Check(!kUnplug.IsCharging, "kbd unplug exits charging");
+
+        // 16) Awake keyboard 97% -> 100% plug-in enters charging (was blocked by median < 99)
+        k.Reset();
+        k.SyncImmediate(97, null, t0);
+        k.Update(100, null, t0.AddSeconds(1), true);
+        Check(k.Update(100, null, t0.AddSeconds(1.5), true).IsCharging, "kbd 97->100 plug-in charging");
+
+        // 17) Keyboard 99% -> 100% and 75% -> 76% (+1% jitter) must NEVER false-trigger charging
+        k.Reset();
+        k.SyncImmediate(99, null, t0);
+        for (int i = 1; i <= 5; i++)
+            Check(!k.Update(100, null, t0.AddSeconds(i), true).IsCharging, $"kbd 99->100 jitter i={i}");
+        k.Reset();
+        k.SyncImmediate(75, null, t0);
+        for (int i = 1; i <= 5; i++)
+            Check(!k.Update(76, null, t0.AddSeconds(i), true).IsCharging, $"kbd 75->76 jitter i={i}");
+
+        // 18) Keyboard unplugged after partial charge (displayed 90%, peak 95% -> drops to 84%): exits charging & fast-recovers to 84%
+        k.Reset();
+        k.SyncImmediate(85, null, t0);
+        k.Update(95, null, t0.AddSeconds(1), true);
+        Check(k.Update(95, null, t0.AddSeconds(2), true).IsCharging, "kbd 85->95 charging");
+        for (int s1 = 1; s1 <= 6; s1++)
+            k.Update(95, null, t0.AddSeconds(35 * s1), true); // _displayed steps up to ~90%
+        (int? Percentage, bool IsCharging) kDrop = default;
+        for (int i = 0; i < 8; i++)
+            kDrop = k.Update(84, null, t0.AddSeconds(220 + i), true);
+        Check(!kDrop.IsCharging && kDrop.Percentage == 84, $"kbd unplug fast recovery pct={kDrop.Percentage} chg={kDrop.IsCharging}");
     }
 }

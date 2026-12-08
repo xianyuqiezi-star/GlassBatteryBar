@@ -6,3 +6,9 @@ obj/
 *.log
 Thumbs.db
 .DS_Store
+__pycache__/
+*.pyc
+firmware/fun60pro-2305/build/
+firmware/**/*.bin
+firmware/**/*.blob
+firmware/**/*backup*.json
