@@ -113,10 +113,16 @@ public partial class MainWindow : Window
         InitializeComponent();
 
         _settings = SettingsService.Load();
-        if (_settings.LastBatterySavedAtUtc.HasValue &&
-            (DateTime.UtcNow - _settings.LastBatterySavedAtUtc.Value) <= TimeSpan.FromHours(2))
+        if (_settings.LastBatterySavedAtUtc.HasValue)
         {
-            _reader.SeedCachedPercentages(_settings.LastKeyboardPct, _settings.LastMousePct);
+            var cacheAge = DateTime.UtcNow - _settings.LastBatterySavedAtUtc.Value;
+            if (cacheAge >= TimeSpan.Zero && cacheAge <= TimeSpan.FromHours(2))
+            {
+                _reader.SeedCachedPercentages(
+                    _settings.LastKeyboardPct,
+                    _settings.LastMousePct,
+                    seedMouseStabilizer: cacheAge <= TimeSpan.FromMinutes(30));
+            }
         }
         Topmost = _settings.AlwaysOnTop;
         BackdropImage.Source = _glassBackdrop.Surface;

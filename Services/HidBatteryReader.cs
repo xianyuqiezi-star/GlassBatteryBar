@@ -194,12 +194,17 @@ public sealed class HidBatteryReader : IDisposable
         }
     }
 
-    public void SeedCachedPercentages(int? keyboardPct, int? mousePct)
+    public void SeedCachedPercentages(int? keyboardPct, int? mousePct, bool seedMouseStabilizer = false)
     {
         lock (_hidLock)
         {
             if (keyboardPct is >= 1 and <= 100) _lastKeyboardPct ??= keyboardPct;
-            if (mousePct is >= 1 and <= 100) _lastMousePct ??= mousePct;
+            if (mousePct is >= 1 and <= 100)
+            {
+                _lastMousePct ??= mousePct;
+                if (seedMouseStabilizer)
+                    _mouseStabilizer.SeedInitialDisplayed(mousePct.Value, DateTime.Now);
+            }
         }
     }
 
@@ -312,10 +317,20 @@ public sealed class HidBatteryReader : IDisposable
         private int _preChargeBase;
         private int _chargePeak;
         private DateTime _chargeEnteredAt = DateTime.MinValue;
+        private DateTime _lastChargeExitedAt = DateTime.MinValue;
         private DateTime _lastClimbAt = DateTime.MinValue;
         private volatile bool _inferredCharging;
 
         public bool IsInferredCharging => _inferredCharging;
+
+        public void SeedInitialDisplayed(int sample, DateTime now)
+        {
+            if (_displayed.HasValue || sample < 1 || sample > 100) return;
+            _displayed = sample;
+            _lastDisplayStepAt = now;
+            _recentTrough = sample;
+            _troughAt = now;
+        }
 
         public void Reset()
         {
@@ -326,6 +341,7 @@ public sealed class HidBatteryReader : IDisposable
             _inHandRawTrough = null;
             _stationaryTrough = null;
             _inferredCharging = false;
+            _lastChargeExitedAt = DateTime.MinValue;
             _downConfirmCount = 0;
             _upSyncConfirmCount = 0;
         }
@@ -349,6 +365,7 @@ public sealed class HidBatteryReader : IDisposable
         public void ForceExitInferredCharging(DateTime now)
         {
             _inferredCharging = false;
+            _lastChargeExitedAt = now;
             _window.Clear();
             _stationaryTrough = null;
             // Reset trough to in-hand baseline so inflated dock charging voltage is never locked in
@@ -417,12 +434,16 @@ public sealed class HidBatteryReader : IDisposable
 
                 if (sample >= baseVal + fastDelta)
                 {
+                    _window.Clear();
+                    _window.Enqueue(sample);
+                    _stationaryTrough = null;
                     _preChargeBase = baseVal;
                     _inferredCharging = true;
                     _chargeEnteredAt = now;
                     _chargePeak = sample;
                     _lastClimbAt = now;
                     _downConfirmCount = 0;
+                    _upSyncConfirmCount = 0;
                     return (_displayed, true);
                 }
             }
@@ -488,10 +509,11 @@ public sealed class HidBatteryReader : IDisposable
 
                                 if (dockStep || postSettleClimb)
                                 {
-                                    _preChargeBase = _stationaryTrough ?? _displayed.Value;
+                                    // Never let a freshly recorded elevated dock voltage overwrite the lower pre-charge baseline
+                                    _preChargeBase = Math.Min(_displayed.Value, _stationaryTrough ?? _displayed.Value);
                                     _inferredCharging = true;
                                     _chargeEnteredAt = now;
-                                    _chargePeak = Math.Max(sample, median);
+                                    _chargePeak = median;
                                     _lastClimbAt = now;
                                 }
                             }
@@ -532,6 +554,7 @@ public sealed class HidBatteryReader : IDisposable
                     if (_isMouse && mouseMovedRecently)
                     {
                         _inferredCharging = false;
+                        _lastChargeExitedAt = now;
                         _window.Clear();
                         _stationaryTrough = null;
                         _inHandRawTrough = sample <= _preChargeBase + 1 ? sample : _preChargeBase;
@@ -541,26 +564,34 @@ public sealed class HidBatteryReader : IDisposable
                         return (_displayed, false);
                     }
 
-                    if (sample > _chargePeak)
+                    int evalSample = _isMouse ? median : sample;
+                    if (evalSample > _chargePeak)
                     {
-                        _chargePeak = sample;
+                        _chargePeak = evalSample;
                         _lastClimbAt = now;
                     }
+
+                    // 5s minimum dwell prevents entry/exit threshold chatter; mouse evaluates median to resist single-frame ADC dips
+                    bool pastMinDwell = !_isMouse || (now - _chargeEnteredAt) >= TimeSpan.FromSeconds(5);
 
                     bool unconfirmedSmallJump = _isMouse
                         && _preChargeBase < 92
                         && _chargePeak <= _preChargeBase + 2
                         && (now - _chargeEnteredAt) > TimeSpan.FromSeconds(45);
 
-                    bool droppedBackToBase = sample <= (_isMouse ? _preChargeBase + 1 : _preChargeBase) || sample <= _chargePeak - 5;
-                    bool stalledLong = (now - _lastClimbAt) > _stallTimeout && sample < 98;
-                    bool fullAndIdleTooLong = sample >= 98 && _displayed >= sample && (now - _lastClimbAt) > TimeSpan.FromMinutes(3);
+                    bool droppedBackToBase = pastMinDwell
+                        && (evalSample <= (_isMouse ? _preChargeBase + 1 : _preChargeBase) || evalSample <= _chargePeak - 5);
+                    bool maxChargeDurationExceeded = _isMouse && (now - _chargeEnteredAt) > TimeSpan.FromMinutes(120);
+                    bool stalledLong = (now - _lastClimbAt) > _stallTimeout && evalSample < 98
+                        && (!_isMouse || evalSample <= _displayed.Value + 3 || maxChargeDurationExceeded);
+                    bool fullAndIdleTooLong = evalSample >= 98 && _displayed >= evalSample && (now - _lastClimbAt) > TimeSpan.FromMinutes(3);
 
                     if (unconfirmedSmallJump || droppedBackToBase || stalledLong || fullAndIdleTooLong)
                     {
                         _inferredCharging = false;
-                        _stationaryTrough = sample;
-                        _recentTrough = sample;
+                        _lastChargeExitedAt = now;
+                        _stationaryTrough = evalSample;
+                        _recentTrough = evalSample;
                         _troughAt = now;
                     }
                 }
@@ -588,9 +619,12 @@ public sealed class HidBatteryReader : IDisposable
             }
 
             // Never permanently trap _displayed below true SoC after offline/wall charging!
+            // For mouse, only upward-resync while actively moving in hand (cannot be on 5V dock) and after 5s post-dock cooldown,
+            // so stationary dock voltage inflation or stale post-pickup SRAM never bypasses charging protection.
             int resyncGap = _isMouse ? 7 : 2;
-            int resyncPolls = _isMouse ? 8 : 4;
-            if ((!_isMouse || !mouseMovedRecently) && (median >= cur + resyncGap || (!_isMouse && median >= 99 && cur < median)))
+            int resyncPolls = 4;
+            bool canUpwardResync = !_isMouse || (mouseMovedRecently && (now - _lastChargeExitedAt) >= TimeSpan.FromSeconds(5));
+            if (canUpwardResync && (median >= cur + resyncGap || (!_isMouse && median >= 99 && cur < median)))
             {
                 _upSyncConfirmCount++;
                 if (_upSyncConfirmCount >= resyncPolls)
@@ -606,6 +640,11 @@ public sealed class HidBatteryReader : IDisposable
             if (median < cur)
             {
                 _downConfirmCount++;
+                if (_isMouse && median <= cur - 6 && _downConfirmCount >= 4)
+                {
+                    // Large sustained drop (e.g. lifted off 5V dock or stale inflated cache): snap to real open-circuit voltage
+                    return SyncImmediate(median, hardwareCharging, now);
+                }
                 if (_downConfirmCount >= 4 && (now - _lastDisplayStepAt) >= TimeSpan.FromSeconds(15))
                 {
                     _displayed = Math.Max(1, cur - 1);
@@ -1436,5 +1475,59 @@ public sealed class HidBatteryReader : IDisposable
         (int? Percentage, bool IsCharging) slow = default;
         for (int i = 0; i < 5; i++) slow = s.Update(84, null, t0.AddSeconds(30 + i), false, false, true, true);
         Check(slow.IsCharging, "81->84 post-settle climb");
+
+        // 6) 10% mouse placed on 5V dock -> jumps to 55% via mouseSettled dockStep (no prior _stationaryTrough)
+        //    must stay stably charging across repeated polls and past the 6m stall timeout while _displayed catches up
+        s.Reset();
+        s.Update(10, null, t0, true, false, false, false);
+        for (int sec = 6; sec <= 420; sec++)
+        {
+            var r = s.Update(55, null, t0.AddSeconds(sec), false, false, true, true);
+            if (sec >= 12) Check(r.IsCharging, $"10->55 dock steady charging sec={sec}");
+        }
+        Check(!s.Update(25, null, t0.AddSeconds(425), true, true, false, false).IsCharging, "10->55 pickup exit");
+
+        // 7) Single-frame ADC dip during charging must not exit charging (median + 5s dwell); sustained drop exits cleanly
+        s.Reset();
+        s.Update(10, null, t0, true, false, false, false);
+        Check(s.Update(55, null, t0.AddSeconds(4), true, false, true, false).IsCharging, "dip test dock entry");
+        for (int i = 5; i <= 15; i++)
+            Check(s.Update(55, null, t0.AddSeconds(i), false, false, true, true).IsCharging, $"dip test steady sec={i}");
+        Check(s.Update(48, null, t0.AddSeconds(16), true, false, true, true).IsCharging, "single-frame dip ignored");
+        Check(s.Update(55, null, t0.AddSeconds(17), true, false, true, true).IsCharging, "recovers after dip");
+        (int? Percentage, bool IsCharging) sustainedDrop = default;
+        for (int i = 18; i <= 24; i++)
+            sustainedDrop = s.Update(48, null, t0.AddSeconds(i), true, false, true, true);
+        Check(!sustainedDrop.IsCharging, "sustained -7% drop exits charging");
+
+        // 8) Restart while already on dock with seeded 11% cache must hold 11% and enter charging (never jump to 55%)
+        s.Reset();
+        s.SeedInitialDisplayed(11, t0);
+        for (int sec = 0; sec <= 20; sec++)
+        {
+            var r = s.Update(55, null, t0.AddSeconds(sec), sec == 0, false, sec >= 3, sec >= 5);
+            Check(r.Percentage <= 12, $"seeded dock restart no jump sec={sec} pct={r.Percentage}");
+            if (sec >= 8) Check(r.IsCharging, $"seeded dock restart charging sec={sec}");
+        }
+
+        // 9) Undocked inflated 73% -> real 15% drops quickly instead of taking 15 minutes at 1%/15s
+        s.Reset();
+        s.SeedInitialDisplayed(73, t0);
+        (int? Percentage, bool IsCharging) undock = default;
+        for (int sec = 0; sec <= 12; sec++)
+            undock = s.Update(15, null, t0.AddSeconds(sec), sec == 0, true, false, false);
+        Check(undock.Percentage == 15 && !undock.IsCharging, $"fast undock drop pct={undock.Percentage}");
+
+        // 10) Post-dock pickup: 5s cooldown blocks stale 55% SRAM while moving; sustained real 45% in hand resyncs after cooldown
+        s.Reset();
+        s.Update(10, null, t0, true, false, false, false);
+        Check(s.Update(55, null, t0.AddSeconds(4), true, false, true, false).IsCharging, "cooldown test dock entry");
+        Check(!s.Update(55, null, t0.AddSeconds(10), true, true, false, false).IsCharging, "cooldown test pickup");
+        for (int sec = 11; sec <= 14; sec++)
+            Check(s.Update(55, null, t0.AddSeconds(sec), true, true, false, false).Percentage == 10, $"cooldown blocks stale SRAM sec={sec}");
+        (int? Percentage, bool IsCharging) inHand = default;
+        for (int sec = 16; sec <= 26; sec++)
+            inHand = s.Update(45, null, t0.AddSeconds(sec), false, true, false, false);
+        Check(inHand.Percentage == 45 && !inHand.IsCharging, $"in-hand post-charge resync pct={inHand.Percentage}");
     }
 }
